@@ -1,0 +1,5 @@
+{
+  "name": "desktop-status-line",
+  "owner": { "name": "void-type" },
+  "plugins": [{ "name": "desktop-status-line", "source": "./" }]
+}

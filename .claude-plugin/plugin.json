@@ -1,0 +1,6 @@
+{
+  "name": "desktop-status-line",
+  "version": "0.3.0",
+  "description": "Status line under the message box in the desktop app: session name, pull request, context, agents and cost.",
+  "types": "./types/index.d.ts"
+}
