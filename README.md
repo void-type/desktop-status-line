@@ -32,8 +32,6 @@ From a shell:
 claude plugin install desktop-status-line --marketplace void-type/desktop-status-line
 ```
 
-This repository is private. The PC needs a GitHub sign-in that can read it (`gh auth login`, then `gh auth setup-git`).
-
 ## Develop
 
 Clone the repository, then point Claude Code at the clone in `.claude/settings.json`:
