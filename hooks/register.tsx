@@ -11,7 +11,7 @@ const sessionId = atom({ plugin: 'desktop-status-line', key: 'sessionId' } as co
 const sessionTitle = atom({ plugin: 'desktop-status-line', key: 'title' } as const, null)
 
 const agentRows = atom({ plugin: 'desktop-status-line', key: 'agentRows' } as const, [])
-const pullRequest = atom({ plugin: 'desktop-status-line', key: 'pr' } as const, null)
+const pullRequests = atom({ plugin: 'desktop-status-line', key: 'prs' } as const, [])
 
 const AGENTS_PANE = 'agents'
 
@@ -20,6 +20,11 @@ const ACTIVE = new Set(['pending', 'running', 'waiting'])
 const CYAN = '#0891b2'
 
 const ENDED = new Set(['completed', 'failed', 'killed'])
+
+/** The branch's newest pull requests drawn; older ones are rarely wanted. */
+const PR_LIMIT = 5
+
+const PR_ICON = '⇄'
 
 /** Read from the end of the transcript: `$.fs.read` refuses over 4 MiB, and titles are rewritten often. */
 const TITLE_TAIL_BYTES = 512 * 1024
@@ -94,7 +99,7 @@ async function resetOnNewSession($: EngineInterface): Promise<void> {
     await update($, sessionTitle, () => null)
     await update($, lastTurnUsd, () => null)
     await update($, agentRows, () => [])
-    await update($, pullRequest, () => null)
+    await update($, pullRequests, () => [])
   }
 
   await update($, sessionId, () => id)
@@ -192,8 +197,16 @@ function checkSummary(rollup: { status?: string; conclusion?: string; state?: st
   return isPending ? 'pending' : 'pass'
 }
 
+type GhPullRequest = {
+  number: number
+  url: string
+  state: string
+  isDraft: boolean
+  statusCheckRollup?: { status?: string; conclusion?: string; state?: string }[]
+}
+
 /**
- * The current branch's pull request; none without `gh`, a GitHub remote or a PR.
+ * The current branch's pull requests, newest first, in every state; none without `gh`, a GitHub remote or a PR.
  *
  * - A failed lookup (offline, timeout, rate limit) keeps the last answer for the same branch.
  */
@@ -206,27 +219,32 @@ async function refreshPr($: EngineInterface): Promise<void> {
   }
 
   const branch = await gitBranch($)
-  let found: PullRequest | null = null
+  let found: PullRequest[] = []
   // A failed lookup keeps the last answer, if it was for this branch.
   let isFailed = false
   try {
     if (branch !== null) {
-      const { exitCode, stdout, stderr } = await $.process.run(
-        ['gh', 'pr', 'view', '--json', 'number,url,state,isDraft,statusCheckRollup'],
+      const { exitCode, stdout } = await $.process.run(
+        [
+          'gh', 'pr', 'list', '--head', branch, '--state', 'all', '--limit', String(PR_LIMIT),
+          '--json', 'number,url,state,isDraft,statusCheckRollup',
+        ],
         { timeoutMs: 8000 },
       )
       if (exitCode === 0) {
-        const pr = JSON.parse(stdout)
-        found = {
-          branch,
-          number: pr.number,
-          url: pr.url,
-          state: pr.state,
-          isDraft: pr.isDraft,
-          checks: checkSummary(pr.statusCheckRollup ?? []),
-        }
+        const listed: GhPullRequest[] = JSON.parse(stdout)
+        found = listed
+          .map(pr => ({
+            branch,
+            number: pr.number,
+            url: pr.url,
+            state: pr.state,
+            isDraft: pr.isDraft,
+            checks: checkSummary(pr.statusCheckRollup ?? []),
+          }))
+          .sort((a, b) => b.number - a.number)
       } else {
-        isFailed = !stderr.includes('no pull requests found')
+        isFailed = true
       }
     }
   } catch {
@@ -237,34 +255,45 @@ async function refreshPr($: EngineInterface): Promise<void> {
     return
   }
 
-  await update($, pullRequest, prev => {
+  await update($, pullRequests, prev => {
     if (!isFailed) {
       return found
     }
 
-    return prev?.branch === branch ? prev : null
+    return prev.length > 0 && prev[0].branch === branch ? prev : []
   })
 }
 
-function prStatus(pr: PullRequest): { text: string; color?: 'success' | 'error' | 'warning' | 'merged' } {
+type PrColor = 'success' | 'error' | 'warning' | 'merged' | 'inactive'
+
+/** Grey for a draft, green for ready, purple for merged, red for closed. */
+function prColor(pr: PullRequest): PrColor {
   if (pr.state === 'MERGED') {
-    return { text: 'merged', color: 'merged' }
+    return 'merged'
   }
 
   if (pr.state === 'CLOSED') {
-    return { text: 'closed' }
+    return 'error'
   }
 
-  const draft = pr.isDraft ? 'draft ' : ''
+  return pr.isDraft ? 'inactive' : 'success'
+}
+
+/** Checks matter only while the pull request is open. */
+function checkMark(pr: PullRequest): { mark: string; color: PrColor } | null {
+  if (pr.state !== 'OPEN') {
+    return null
+  }
+
   if (pr.checks === 'fail') {
-    return { text: `${draft}✗`, color: 'error' }
+    return { mark: '✗', color: 'error' }
   }
 
   if (pr.checks === 'pending') {
-    return { text: `${draft}…`, color: 'warning' }
+    return { mark: '…', color: 'warning' }
   }
 
-  return pr.checks === 'pass' ? { text: `${draft}✓`, color: 'success' } : { text: draft.trim() }
+  return pr.checks === 'pass' ? { mark: '✓', color: 'success' } : null
 }
 
 /** Background agents can finish while the main loop is idle; recheck only while any run. */
@@ -388,7 +417,7 @@ export const register: Register = on => {
     const lastTurn = await read($, lastTurnUsd)
     const rows = await read($, agentRows)
     const title = await read($, sessionTitle)
-    const pr = await read($, pullRequest)
+    const prs = await read($, pullRequests)
     const { Box, Button, Link, Text } = $.ui.resolve(e)
 
     const text = (content: JSX.Element | string, color?: string) => (
@@ -435,12 +464,21 @@ export const register: Register = on => {
 
     const buttons = parts.length
 
-    if (pr !== null) {
-      const status = prStatus(pr)
+    if (prs.length > 0) {
       parts.push(
         <Box gap={1}>
-          <Link href={pr.url} label={`#${pr.number}`} />
-          {status.text ? text(status.text, status.color) : null}
+          {prs.map(pr => {
+            const check = checkMark(pr)
+
+            return (
+              <Box key={`pr-${pr.number}`}>
+                <Text mono size="caption" color={prColor(pr)}>
+                  <Link href={pr.url} label={`${PR_ICON} #${pr.number}`} />
+                </Text>
+                {check === null ? null : text(check.mark, check.color)}
+              </Box>
+            )
+          })}
         </Box>,
       )
     }

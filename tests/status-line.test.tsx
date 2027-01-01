@@ -43,12 +43,12 @@ async function lineOf(ui: any): Promise<string | undefined> {
 }
 
 test('every part is drawn in order, with 2-decimal dollars', async ($, on) => {
-  on('state.get', stateOf({ snapshot: SNAPSHOT, lastTurnUsd: 0.384, agentRows: ROWS, title: 'My session', pr: PR }))
+  on('state.get', stateOf({ snapshot: SNAPSHOT, lastTurnUsd: 0.384, agentRows: ROWS, title: 'My session', prs: [PR] }))
 
   const ui = await $.ui.mount({ ...HINT_LINE, surface: 'desktop' })
 
-  expect(await lineOf(ui)).toBe('My session🤖 3 ▶1|#12✓|61%|$4.40|$0.38')
-  expect((await ui.find({ type: 'Link' }))?.props.label).toBe('#12')
+  expect(await lineOf(ui)).toBe('My session🤖 3 ▶1|⇄ #12✓|61%|$4.40|$0.38')
+  expect((await ui.find({ type: 'Link' }))?.props.href).toBe(PR.url)
   await ui.unmount()
 })
 
@@ -170,7 +170,7 @@ test('a new session id drops what the old session left', async ($, on) => {
     ['title', 'Old name'],
     ['agentRows', ROWS],
     ['lastTurnUsd', 1],
-    ['pr', PR],
+    ['prs', [PR]],
   ])
 
   memoryState(on, store)
@@ -181,30 +181,48 @@ test('a new session id drops what the old session left', async ($, on) => {
 
   await $.turn.start({ turnId: 't1' } as never)
 
-  expect([store.get('title'), store.get('agentRows'), store.get('lastTurnUsd'), store.get('pr')]).toEqual([null, [], null, null])
+  expect([store.get('title'), store.get('agentRows'), store.get('lastTurnUsd'), store.get('prs')]).toEqual([null, [], null, []])
 })
 
-const STATES: [string, object, string][] = [
-  ['merged', { state: 'MERGED' }, 'merged'],
-  ['closed', { state: 'CLOSED' }, 'closed'],
-  ['draft', { isDraft: true, checks: 'pending' }, 'draft …'],
-  ['failing', { checks: 'fail' }, '✗'],
+const STATES: [string, object, string, string | null][] = [
+  ['ready', {}, 'success', '✓'],
+  ['draft', { isDraft: true, checks: 'pending' }, 'inactive', '…'],
+  ['failing', { checks: 'fail' }, 'success', '✗'],
+  ['merged', { state: 'MERGED' }, 'merged', null],
+  ['closed', { state: 'CLOSED' }, 'error', null],
 ]
 
-for (const [name, change, shown] of STATES) {
-  test(`a ${name} pull request reads "${shown}"`, async ($, on) => {
-    on('state.get', stateOf({ snapshot: SNAPSHOT, pr: { ...PR, ...change } }))
+for (const [name, change, color, mark] of STATES) {
+  test(`a ${name} pull request is drawn ${color}${mark ? ` with ${mark}` : ''}`, async ($, on) => {
+    on('state.get', stateOf({ snapshot: SNAPSHOT, prs: [{ ...PR, ...change }] }))
 
     const ui = await $.ui.mount({ ...HINT_LINE, surface: 'desktop' })
+    const label = (await ui.findAll({ type: 'Text' })).find(t => t.text === '⇄ #12' && t.props.color)
 
-    expect(await lineOf(ui)).toBe(`#12${shown}|61%|$4.40`)
+    expect(label?.props.color).toBe(color)
+    expect(await lineOf(ui)).toBe(`⇄ #12${mark ?? ''}|61%|$4.40`)
     await ui.unmount()
   })
 }
 
+test('each pull request gets its own link', async ($, on) => {
+  const prs = [
+    { ...PR, number: 14, url: 'https://github.com/o/r/pull/14', isDraft: true, checks: 'none' },
+    { ...PR, number: 12, state: 'MERGED' },
+  ]
+  on('state.get', stateOf({ snapshot: SNAPSHOT, prs }))
+
+  const ui = await $.ui.mount({ ...HINT_LINE, surface: 'desktop' })
+  const links = await ui.findAll({ type: 'Link' })
+
+  expect(links.map((link: any) => link.props.href)).toEqual([prs[0].url, PR.url])
+  expect(await lineOf(ui)).toBe('⇄ #14⇄ #12|61%|$4.40')
+  await ui.unmount()
+})
+
 /** A turn that ends on branch `main`, `gh` answering `gh`; resolves the stored PR once the lookup ran. */
 async function lookUp($: any, on: any, gh: { exitCode: number; stdout: string; stderr: string }, before?: object) {
-  const store = new Map<string, unknown>(before ? [['pr', before]] : [])
+  const store = new Map<string, unknown>(before ? [['prs', [before]]] : [])
   const clock = mock.clock(on)
 
   memoryState(on, store)
@@ -221,7 +239,7 @@ async function lookUp($: any, on: any, gh: { exitCode: number; stdout: string; s
   await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'done' } as never)
   await clock.advance(1)
 
-  return store.get('pr') as { number: number; checks: string } | null
+  return store.get('prs') as { number: number; checks: string }[]
 }
 
 const ROLLUPS: [string, object[], string][] = [
@@ -234,22 +252,29 @@ const ROLLUPS: [string, object[], string][] = [
 for (const [name, statusCheckRollup, checks] of ROLLUPS) {
   test(`a turn looks up the pull request: ${name}`, async ($, on) => {
     const view = { number: 7, url: PR.url, state: 'OPEN', isDraft: false, statusCheckRollup }
-    const pr = await lookUp($, on, { exitCode: 0, stdout: JSON.stringify(view), stderr: '' })
+    const prs = await lookUp($, on, { exitCode: 0, stdout: JSON.stringify([view]), stderr: '' })
 
-    expect(pr?.checks).toBe(checks)
+    expect(prs[0]?.checks).toBe(checks)
   })
 }
 
 test('a failed lookup keeps the same branch pull request', async ($, on) => {
-  const pr = await lookUp($, on, { exitCode: 1, stdout: '', stderr: 'timeout' }, { ...PR, branch: 'main' })
+  const prs = await lookUp($, on, { exitCode: 1, stdout: '', stderr: 'timeout' }, { ...PR, branch: 'main' })
 
-  expect(pr?.number).toBe(12)
+  expect(prs.map(pr => pr.number)).toEqual([12])
+})
+
+test('a lookup lists every pull request, newest first', async ($, on) => {
+  const listed = [7, 9, 8].map(number => ({ number, url: PR.url, state: 'MERGED', isDraft: false, statusCheckRollup: [] }))
+  const prs = await lookUp($, on, { exitCode: 0, stdout: JSON.stringify(listed), stderr: '' })
+
+  expect(prs.map(pr => pr.number)).toEqual([9, 8, 7])
 })
 
 test('a branch with no pull request clears it', async ($, on) => {
-  const gh = { exitCode: 1, stdout: '', stderr: 'no pull requests found for branch "main"' }
+  const gh = { exitCode: 0, stdout: '[]', stderr: '' }
 
-  expect(await lookUp($, on, gh, { ...PR, branch: 'main' })).toBe(null)
+  expect(await lookUp($, on, gh, { ...PR, branch: 'main' })).toEqual([])
 })
 
 test('terminal leaves the hint line to the engine', async ($, on) => {
