@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
-import type { AgentRow, PullRequest, StatusSnapshot } from '../types'
+import type { AgentRow, StatusSnapshot } from '../types'
 
 const snapshot = atom({ plugin: 'desktop-status-line', key: 'snapshot' } as const, null)
 const lastTurnUsd = atom({ plugin: 'desktop-status-line', key: 'lastTurnUsd' } as const, null)
@@ -11,7 +11,6 @@ const sessionId = atom({ plugin: 'desktop-status-line', key: 'sessionId' } as co
 const sessionTitle = atom({ plugin: 'desktop-status-line', key: 'title' } as const, null)
 
 const agentRows = atom({ plugin: 'desktop-status-line', key: 'agentRows' } as const, [])
-const pullRequests = atom({ plugin: 'desktop-status-line', key: 'prs' } as const, [])
 
 const AGENTS_PANE = 'agents'
 
@@ -20,11 +19,6 @@ const ACTIVE = new Set(['pending', 'running', 'waiting'])
 const CYAN = '#0891b2'
 
 const ENDED = new Set(['completed', 'failed', 'killed'])
-
-/** The branch's newest pull requests drawn; older ones are rarely wanted. */
-const PR_LIMIT = 5
-
-const PR_ICON = '⇄'
 
 /** Read from the end of the transcript: `$.fs.read` refuses over 4 MiB, and titles are rewritten often. */
 const TITLE_TAIL_BYTES = 512 * 1024
@@ -99,32 +93,17 @@ async function resetOnNewSession($: EngineInterface): Promise<void> {
     await update($, sessionTitle, () => null)
     await update($, lastTurnUsd, () => null)
     await update($, agentRows, () => [])
-    await update($, pullRequests, () => [])
   }
 
   await update($, sessionId, () => id)
-}
-
-async function gitBranch($: EngineInterface): Promise<string | null> {
-  try {
-    const { exitCode, stdout } = await $.process.run(
-      ['git', '--no-optional-locks', 'branch', '--show-current'],
-      { timeoutMs: 3000 },
-    )
-
-    return exitCode === 0 && stdout.trim() ? stdout.trim() : null
-  } catch {
-    return null
-  }
 }
 
 async function sessionCost($: EngineInterface): Promise<number | null> {
   return (await $.session.usage()).cost?.usd ?? null
 }
 
-// The newest lookup of each kind: a slow older answer must not land after it. A reload may restart these.
+// The newest lookup: a slow older answer must not land after it. A reload may restart this.
 let agentsLookup = 0
-let prLookup = 0
 
 /** The list drops an agent some time after it ends, so rows are kept in state. */
 async function refreshAgents($: EngineInterface): Promise<void> {
@@ -178,124 +157,6 @@ function agentMark(status: string): { mark: string; color?: 'success' | 'error' 
   return ACTIVE.has(status) ? { mark: '▶', color: 'warning' } : { mark: '…' }
 }
 
-const FAILED_CHECKS = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'])
-
-/** Rolls up `gh`'s check runs (`status`, `conclusion`) and commit statuses (`state`). */
-function checkSummary(rollup: { status?: string; conclusion?: string; state?: string }[]): PullRequest['checks'] {
-  if (rollup.length === 0) {
-    return 'none'
-  }
-
-  if (rollup.some(c => FAILED_CHECKS.has(c.conclusion || c.state || ''))) {
-    return 'fail'
-  }
-
-  const isPending = rollup.some(
-    c => (c.status !== undefined && c.status !== 'COMPLETED') || c.state === 'PENDING' || c.state === 'EXPECTED',
-  )
-
-  return isPending ? 'pending' : 'pass'
-}
-
-type GhPullRequest = {
-  number: number
-  url: string
-  state: string
-  isDraft: boolean
-  statusCheckRollup?: { status?: string; conclusion?: string; state?: string }[]
-}
-
-/**
- * The current branch's pull requests, newest first, in every state; none without `gh`, a GitHub remote or a PR.
- *
- * - A failed lookup (offline, timeout, rate limit) keeps the last answer for the same branch.
- */
-async function refreshPr($: EngineInterface): Promise<void> {
-  const lookup = ++prLookup
-  // The terminal draws nothing here, so it makes no calls to GitHub.
-  const surfaces = await $.session.surfaces()
-  if (surfaces.length > 0 && surfaces.every(surface => surface === 'terminal')) {
-    return
-  }
-
-  const branch = await gitBranch($)
-  let found: PullRequest[] = []
-  // A failed lookup keeps the last answer, if it was for this branch.
-  let isFailed = false
-  try {
-    if (branch !== null) {
-      const { exitCode, stdout } = await $.process.run(
-        [
-          'gh', 'pr', 'list', '--head', branch, '--state', 'all', '--limit', String(PR_LIMIT),
-          '--json', 'number,url,state,isDraft,statusCheckRollup',
-        ],
-        { timeoutMs: 8000 },
-      )
-      if (exitCode === 0) {
-        const listed: GhPullRequest[] = JSON.parse(stdout)
-        found = listed
-          .map(pr => ({
-            branch,
-            number: pr.number,
-            url: pr.url,
-            state: pr.state,
-            isDraft: pr.isDraft,
-            checks: checkSummary(pr.statusCheckRollup ?? []),
-          }))
-          .sort((a, b) => b.number - a.number)
-      } else {
-        isFailed = true
-      }
-    }
-  } catch {
-    isFailed = true
-  }
-
-  if (lookup !== prLookup) {
-    return
-  }
-
-  await update($, pullRequests, prev => {
-    if (!isFailed) {
-      return found
-    }
-
-    return prev.length > 0 && prev[0].branch === branch ? prev : []
-  })
-}
-
-type PrColor = 'success' | 'error' | 'warning' | 'merged' | 'inactive'
-
-/** Grey for a draft, green for ready, purple for merged, red for closed. */
-function prColor(pr: PullRequest): PrColor {
-  if (pr.state === 'MERGED') {
-    return 'merged'
-  }
-
-  if (pr.state === 'CLOSED') {
-    return 'error'
-  }
-
-  return pr.isDraft ? 'inactive' : 'success'
-}
-
-/** Checks matter only while the pull request is open. */
-function checkMark(pr: PullRequest): { mark: string; color: PrColor } | null {
-  if (pr.state !== 'OPEN') {
-    return null
-  }
-
-  if (pr.checks === 'fail') {
-    return { mark: '✗', color: 'error' }
-  }
-
-  if (pr.checks === 'pending') {
-    return { mark: '…', color: 'warning' }
-  }
-
-  return pr.checks === 'pass' ? { mark: '✓', color: 'success' } : null
-}
-
 /** Background agents can finish while the main loop is idle; recheck only while any run. */
 async function pollRunningAgents($: EngineInterface): Promise<void> {
   const rows = await read($, agentRows)
@@ -330,9 +191,6 @@ export const register: Register = on => {
     await refresh($)
     await refreshTitle($)
     $.clock.every(5000, () => void pollRunningAgents($))
-    // Checks finish on GitHub's time, not the session's.
-    $.clock.every(60_000, () => void refreshPr($))
-    $.clock.after(0, () => void refreshPr($))
 
     return result
   })
@@ -394,11 +252,6 @@ export const register: Register = on => {
 
     await refresh($)
 
-    // Not awaited: the turn does not wait on GitHub.
-    if (e.agentId === undefined) {
-      $.clock.after(0, () => void refreshPr($))
-    }
-
     return result
   })
 
@@ -417,8 +270,7 @@ export const register: Register = on => {
     const lastTurn = await read($, lastTurnUsd)
     const rows = await read($, agentRows)
     const title = await read($, sessionTitle)
-    const prs = await read($, pullRequests)
-    const { Box, Button, Link, Text } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
 
     const text = (content: JSX.Element | string, color?: string) => (
       <Text mono size="caption" color={color}>
@@ -463,25 +315,6 @@ export const register: Register = on => {
     }
 
     const buttons = parts.length
-
-    if (prs.length > 0) {
-      parts.push(
-        <Box gap={1}>
-          {prs.map(pr => {
-            const check = checkMark(pr)
-
-            return (
-              <Box key={`pr-${pr.number}`}>
-                <Text mono size="caption" color={prColor(pr)}>
-                  <Link href={pr.url} label={`${PR_ICON} #${pr.number}`} />
-                </Text>
-                {check === null ? null : text(check.mark, check.color)}
-              </Box>
-            )
-          })}
-        </Box>,
-      )
-    }
 
     if (s.percent === null) {
       parts.push(text(<Text dimColor>…%</Text>))

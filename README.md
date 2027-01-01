@@ -3,18 +3,15 @@
 A Claude Code mod that puts a compact status line under the message box in the Claude desktop app.
 
 ```
-Session name  🤖 1 | ⇄ #14✓ ⇄ #12 | 20% | $2.58 | $0.53
+Session name  🤖 1 | 20% | $2.58 | $0.53
 ```
 
 | Part | Meaning |
 | --- | --- |
 | Session name | Click to copy it. |
 | 🤖 | Agents used, with `▶` for those running. Click for details. |
-| `⇄ #14✓` | The branch's pull requests, newest first, up to 5. Grey is a draft, green is ready, purple is merged, red is closed. An open one shows its checks. Click one to open it. |
 | `%` | Context used. Yellow from 50%, red from 75%. |
 | Prices | Session cost, then the last turn's cost. |
-
-PR status needs `gh`, installed and signed in.
 
 ## Install
 
